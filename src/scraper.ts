@@ -1,221 +1,155 @@
 import { Store, Offer, Category } from './types.js';
 
-const BASE_URL = 'https://web.matpriskollen.se';
-const CACHE_TTL = 60 * 60 * 1000; // 1 hour in milliseconds
+const BASE_URL = 'https://matpriskollen.se';
+const CACHE_TTL = 60 * 60 * 1000; // 1 hour
+const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
 
 interface CachedData {
   offers: Offer[];
   categories: Category[];
   timestamp: number;
+  storesKey: string;
 }
 
 let cache: CachedData | null = null;
+let inFlight: { storesKey: string; promise: Promise<{ offers: Offer[]; categories: Category[] }> } | null = null;
 
-/**
- * Decodes HTML entities using Node.js built-in HTML parser
- */
-function decodeHtmlEntities(text: string): string {
-  // Use a simple approach: create a temporary element-like behavior
-  // Replace numeric entities and named entities
-  return text
-    .replace(/&#x([0-9A-Fa-f]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .trim();
-}
-
-/**
- * Formats store IDs into the cookie format expected by matpriskollen.se
- * Example: ["711", "3426"] => "%2C711%2C3426"
- */
-function formatStoreIdsCookie(stores: Store[]): string {
-  const storeIds = stores.map(s => s.storeId);
-  return encodeURIComponent(',' + storeIds.join(','));
-}
-
-/**
- * Fetches the HTML from matpriskollen.se with the selected stores cookie
- */
-async function fetchHTML(stores: Store[], path: string = ''): Promise<string> {
-  const cookie = `_SelectedStores=${formatStoreIdsCookie(stores)}`;
-  const url = path ? `${BASE_URL}${path}` : BASE_URL;
-  
-  const response = await fetch(url, {
-    headers: {
-      'Cookie': cookie,
-      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
-    }
+async function fetchJSON<T>(path: string): Promise<T> {
+  const response = await fetch(`${BASE_URL}${path}`, {
+    headers: { 'User-Agent': USER_AGENT, 'Accept': 'application/json' }
   });
-
   if (!response.ok) {
-    throw new Error(`Failed to fetch data: ${response.status} ${response.statusText}`);
+    throw new Error(`GET ${path} failed: ${response.status} ${response.statusText}`);
   }
-
-  return await response.text();
+  return (await response.json()) as T;
 }
 
-/**
- * Fetches categories from the main page
- */
-async function fetchCategories(stores: Store[]): Promise<Category[]> {
-  const html = await fetchHTML(stores); // Fetch from main page, not /Offer
-  const categories: Category[] = [];
-  
-  // Parse category links from "Varugrupper" section
-  // Format: <a ... href="/Offer/ByCategory/{id}">{name}</a>
-  const categoryRegex = /href="\/Offer\/ByCategory\/([a-f0-9-]+)">([^<]+)<\/a>/gi;
-  let match;
-  
-  while ((match = categoryRegex.exec(html)) !== null) {
-    const id = match[1];
-    const name = decodeHtmlEntities(match[2]);
-    
-    categories.push({
-      name,
-      slug: id
-    });
-  }
-  
-  return categories;
+/** Parses the first number in strings like "11,90/frp" or "2 för 40,00". */
+function parsePrice(text: string): number | null {
+  const m = /(\d+(?:[,.]\d+)?)/.exec(text.replace(/\s(?=\d{3}\b)/g, ''));
+  return m ? parseFloat(m[1].replace(',', '.')) : null;
 }
 
-/**
- * Parses the HTML to extract offers from a category page
- * The offers are in tables with specific CSS classes
- */
-function parseOffersFromHTML(html: string, categoryName: string, stores: Store[]): Offer[] {
-  const offers: Offer[] = [];
-  
-  // Create a map of butikId to store name for quick lookup
-  const butikIdToName = new Map<string, string>();
-  for (const store of stores) {
-    butikIdToName.set(store.butikId, store.name);
-  }
-  
-  // Parse offer rows from tables
-  // Structure: <tr class="list-inline">...</tr>
-  const rowRegex = /<tr class="list-inline">([\s\S]*?)<\/tr>/gi;
-  let rowMatch;
-  
-  while ((rowMatch = rowRegex.exec(html)) !== null) {
-    const rowHtml = rowMatch[1];
-    
-    // Extract product name (first part before <br/>)
-    const productMatch = /<td class="offerlist__td_article">\s*([^<]+)/i.exec(rowHtml);
-    
-    // Extract price
-    const priceMatch = /<td class="offerlist__td_price">([^<]+)<\/td>/i.exec(rowHtml);
-    
-    // Extract butikId from the add to cart element
-    // Format: <td class="offerlist__td_add_to_cart">...<a ... ?butikId={uuid}...
-    const butikIdMatch = /[?&]butikId=([a-f0-9-]{36})/i.exec(rowHtml);
-    
-    // Extract volume/quantity
-    const volumeMatch = /<td class="offerlist__td_volume">([^<]+)<\/td>/i.exec(rowHtml);
-    
-    if (!productMatch || !priceMatch || !butikIdMatch) continue;
-    
-    const butikId = butikIdMatch[1];
-    const storeName = butikIdToName.get(butikId);
-    
-    // Skip if this store is not in our config
-    if (!storeName) continue;
-    
-    const productName = decodeHtmlEntities(productMatch[1]);
-    
-    const priceStr = priceMatch[1].trim();
-    const volume = volumeMatch ? volumeMatch[1].trim() : '';
-    
-    // Parse price (format: "69,90/frp" or "299,00/kg")
-    const priceValueMatch = /(\d+)[,.](\d+)/.exec(priceStr);
-    if (!priceValueMatch) continue;
-    
-    const price = parseFloat(priceValueMatch[1] + '.' + priceValueMatch[2]);
-    
-    offers.push({
-      productName: `${productName}${volume ? ' (' + volume + ')' : ''}`,
-      price,
-      category: categoryName,
-      storeName,
-      butikId
-    });
-  }
-  
-  return offers;
+function toDate(unixSeconds: number | null | undefined): string {
+  if (!unixSeconds) return '';
+  return new Date(unixSeconds * 1000).toLocaleDateString('sv-SE', { timeZone: 'Europe/Stockholm' });
 }
 
-/**
- * Checks if cached data is still valid
- */
-function isCacheValid(): boolean {
-  if (!cache) return false;
-  return Date.now() - cache.timestamp < CACHE_TTL;
+interface ApiOffer {
+  price?: string;
+  comprice?: string;
+  regular?: string;
+  displayedDiscount?: number | null;
+  condition?: string;
+  description?: string;
+  volume?: string;
+  requiresMembershipCard?: boolean;
+  validFrom?: number;
+  validTo?: number;
+  product?: {
+    name?: string;
+    origin?: string | null;
+    brand?: { name?: string } | string | null;
+    mainCategory?: { name?: string } | null;
+    subCategory?: { name?: string } | null;
+  };
 }
 
-/**
- * Fetches offers from matpriskollen.se with caching
- */
-export async function scrapeOffers(stores: Store[]): Promise<{ offers: Offer[], categories: Category[] }> {
-  if (isCacheValid() && cache) {
+function mapOffer(o: ApiOffer, store: Store): Offer {
+  const p = o.product ?? {};
+  const brand = typeof p.brand === 'string' ? p.brand : p.brand?.name ?? null;
+  const priceText = (o.price ?? '').trim();
+  return {
+    productName: (p.name ?? o.description ?? '').trim(),
+    brand: brand || null,
+    volume: (o.volume ?? '').trim(),
+    price: parsePrice(priceText),
+    priceText,
+    comparisonPrice: (o.comprice ?? '').trim(),
+    regularPrice: (o.regular ?? '').trim(),
+    discountPercent: o.displayedDiscount ?? null,
+    condition: (o.condition ?? '').trim(),
+    requiresMembership: !!o.requiresMembershipCard,
+    origin: p.origin || null,
+    category: p.mainCategory?.name ?? 'Övrigt',
+    subCategory: p.subCategory?.name ?? null,
+    validFrom: toDate(o.validFrom),
+    validTo: toDate(o.validTo),
+    storeName: store.name,
+    storeKey: store.storeKey
+  };
+}
+
+/** Fetches all current offers for one store. */
+export async function fetchStoreOffers(store: Store): Promise<Offer[]> {
+  const data = await fetchJSON<{ storeName?: string; offers?: ApiOffer[] }>(
+    `/api/v1/stores/${encodeURIComponent(store.storeKey)}/offers`
+  );
+  return (data.offers ?? []).map(o => mapOffer(o, store));
+}
+
+export interface NearbyStore {
+  id: number;
+  key: string;
+  name: string;
+  chainName: string;
+  offerCount: number;
+  dist: string;
+}
+
+/** Lists stores near a coordinate (used to find storeKeys). */
+export async function findStores(lat: number, lon: number, limit = 30): Promise<NearbyStore[]> {
+  return fetchJSON<NearbyStore[]>(`/api/v1/stores?lat=${lat}&lon=${lon}&limit=${limit}`);
+}
+
+/** Fetches offers for all configured stores, with a 1-hour cache. */
+export async function scrapeOffers(stores: Store[]): Promise<{ offers: Offer[]; categories: Category[] }> {
+  const storesKey = stores.map(s => s.storeKey).join(',');
+  if (cache && cache.storesKey === storesKey && Date.now() - cache.timestamp < CACHE_TTL) {
     console.error('[Cache] Using cached data');
     return { offers: cache.offers, categories: cache.categories };
   }
-  
-  console.error('[Scraper] Fetching fresh data from matpriskollen.se');
-  
-  try {
-    // Fetch categories from the main page
-    const categories = await fetchCategories(stores);
-    console.error(`[Scraper] Found ${categories.length} categories`);
-    
-    // Fetch offers from each category page
-    const allOffers: Offer[] = [];
-    
-    // Fetch all categories to ensure we don't miss important ones like vegetables and meat
-    console.error(`[Scraper] Fetching offers from ${categories.length} categories...`);
-    
-    for (const category of categories) {
-      try {
-        const categoryUrl = `/Offer/ByCategory/${category.slug}`;
-        const categoryHtml = await fetchHTML(stores, categoryUrl);
-        const categoryOffers = parseOffersFromHTML(categoryHtml, category.name, stores);
-        allOffers.push(...categoryOffers);
-        console.error(`[Scraper] Found ${categoryOffers.length} offers in ${category.name}`);
-      } catch (error) {
-        console.error(`[Scraper] Error fetching category ${category.name}:`, error);
-      }
-    }
-    
-    // Update cache
-    cache = {
-      offers: allOffers,
-      categories,
-      timestamp: Date.now()
-    };
-    
-    console.error(`[Scraper] Successfully scraped ${allOffers.length} offers across ${categories.length} categories`);
-    
-    return { offers: allOffers, categories };
-  } catch (error) {
-    console.error('[Scraper] Error:', error);
-    
-    // Return cached data if available, even if expired
-    if (cache) {
-      console.error('[Scraper] Returning stale cache due to error');
-      return { offers: cache.offers, categories: cache.categories };
-    }
-    
-    throw error;
-  }
+
+  if (inFlight && inFlight.storesKey === storesKey) return inFlight.promise;
+  const promise = fetchAll(stores, storesKey).finally(() => { inFlight = null; });
+  inFlight = { storesKey, promise };
+  return promise;
 }
 
-/**
- * Clears the cache (useful for testing)
- */
+async function fetchAll(stores: Store[], storesKey: string): Promise<{ offers: Offer[]; categories: Category[] }> {
+  console.error('[Scraper] Fetching fresh data from matpriskollen.se');
+  const results = await Promise.allSettled(stores.map(fetchStoreOffers));
+
+  const offers: Offer[] = [];
+  const errors: string[] = [];
+  results.forEach((r, i) => {
+    if (r.status === 'fulfilled') {
+      offers.push(...r.value);
+      console.error(`[Scraper] ${stores[i].name}: ${r.value.length} offers`);
+    } else {
+      errors.push(`${stores[i].name}: ${r.reason}`);
+      console.error(`[Scraper] ${stores[i].name} failed:`, r.reason);
+    }
+  });
+
+  if (errors.length === stores.length && stores.length > 0) {
+    if (cache) {
+      console.error('[Scraper] All stores failed, returning stale cache');
+      return { offers: cache.offers, categories: cache.categories };
+    }
+    throw new Error(`Failed to fetch offers. ${errors.join('; ')}`);
+  }
+
+  const counts = new Map<string, number>();
+  for (const o of offers) counts.set(o.category, (counts.get(o.category) ?? 0) + 1);
+  const categories = [...counts.entries()]
+    .map(([name, offerCount]) => ({ name, offerCount }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'sv'));
+
+  cache = { offers, categories, timestamp: Date.now(), storesKey };
+  return { offers, categories };
+}
+
 export function clearCache(): void {
   cache = null;
 }

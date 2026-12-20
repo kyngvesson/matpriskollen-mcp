@@ -11,7 +11,7 @@ import { readFile } from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { Store, Offer, GetOffersParams } from './types.js';
-import { scrapeOffers } from './scraper.js';
+import { scrapeOffers, findStores } from './scraper.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -35,99 +35,108 @@ async function loadStores(): Promise<void> {
 const tools: Tool[] = [
   {
     name: 'get_offers',
-    description: 'Fetch current special offers from configured grocery stores. Can be filtered by store names/IDs or categories. Returns product name, price, category, and store.',
+    description: 'Fetch current special offers from the configured grocery stores (matpriskollen.se). Optionally filter by store, category or a search term. Returns product, sale price, comparison price, regular price, conditions (e.g. membership required) and validity dates, grouped by category.',
     inputSchema: {
       type: 'object',
       properties: {
-        storeIds: {
+        stores: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional: Filter by store IDs from cookie (e.g., ["711", "3426"])'
+          description: 'Optional: store names (case-insensitive substring, e.g. ["Lidl"]) or storeKeys to include'
         },
         categories: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional: Filter by category slugs (use get_categories to see available categories)'
+          description: 'Optional: category names, e.g. ["Kött", "Grönsaker"] (see get_categories)'
+        },
+        search: {
+          type: 'string',
+          description: 'Optional: case-insensitive text to match in product name, brand or subcategory, e.g. "kyckling"'
         }
       }
     }
   },
   {
     name: 'list_stores',
-    description: 'List all configured grocery stores with their names and IDs. Use this to see which stores are available.',
-    inputSchema: {
-      type: 'object',
-      properties: {}
-    }
+    description: 'List the configured grocery stores with their names and storeKeys.',
+    inputSchema: { type: 'object', properties: {} }
   },
   {
     name: 'get_categories',
-    description: 'Get all available offer categories from the website. Categories include things like protein, vegetables, dairy, etc. Use these category names to filter offers.',
+    description: 'List the categories present in the current offers of the configured stores, with offer counts.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'find_stores',
+    description: 'Find grocery stores near a coordinate on matpriskollen.se, returning their names, storeKeys, distance (km) and offer counts. Useful for adding stores to config.json.',
     inputSchema: {
       type: 'object',
-      properties: {}
+      properties: {
+        lat: { type: 'number', description: 'Latitude, e.g. 59.3143' },
+        lon: { type: 'number', description: 'Longitude, e.g. 18.0735' },
+        limit: { type: 'number', description: 'Max number of stores (default 20)' }
+      },
+      required: ['lat', 'lon']
     }
   }
 ];
 
-// Filter offers based on parameters
-function filterOffers(offers: Offer[], params: GetOffersParams, stores: Store[]): Offer[] {
+function filterOffers(offers: Offer[], params: GetOffersParams): Offer[] {
   let filtered = offers;
 
-  if (params.storeIds && params.storeIds.length > 0) {
-    // Map store IDs to butikIds for filtering
-    const butikIds = stores
-      .filter(s => params.storeIds!.includes(s.storeId))
-      .map(s => s.butikId);
-    
-    if (butikIds.length > 0) {
-      filtered = filtered.filter(o => butikIds.includes(o.butikId));
-    }
+  if (params.stores && params.stores.length > 0) {
+    const wanted = params.stores.map(s => s.toLowerCase());
+    filtered = filtered.filter(o =>
+      wanted.some(w => o.storeKey.toLowerCase() === w || o.storeName.toLowerCase().includes(w))
+    );
   }
 
   if (params.categories && params.categories.length > 0) {
-    const categoriesLower = params.categories.map(c => c.toLowerCase());
-    filtered = filtered.filter(o => 
-      categoriesLower.includes(o.category.toLowerCase())
+    const wanted = params.categories.map(c => c.toLowerCase());
+    filtered = filtered.filter(o => wanted.includes(o.category.toLowerCase()));
+  }
+
+  if (params.search) {
+    const q = params.search.toLowerCase();
+    filtered = filtered.filter(o =>
+      [o.productName, o.brand, o.subCategory].some(f => f && f.toLowerCase().includes(q))
     );
   }
 
   return filtered;
 }
 
-// Format offers for output
-function formatOffers(offers: Offer[]): string {
-  if (offers.length === 0) {
-    return 'No offers found matching the criteria.';
-  }
+function formatOffer(o: Offer): string {
+  const name = [o.brand, o.productName].filter(Boolean).join(' ') + (o.volume ? ` (${o.volume})` : '');
+  const parts = [`${o.priceText}`];
+  if (o.comparisonPrice) parts.push(`jmf ${o.comparisonPrice}`);
+  if (o.regularPrice) parts.push(`ord. ${o.regularPrice}`);
+  if (o.discountPercent) parts.push(`-${o.discountPercent}%`);
+  let line = `- **${name}** at ${o.storeName}: ${parts.join(', ')}`;
+  const extras: string[] = [];
+  if (o.condition) extras.push(o.condition);
+  else if (o.requiresMembership) extras.push('Requires membership card');
+  if (o.validFrom || o.validTo) extras.push(`valid ${o.validFrom}–${o.validTo}`);
+  if (o.origin) extras.push(`origin: ${o.origin}`);
+  if (extras.length) line += `\n  - ${extras.join(' · ')}`;
+  return line;
+}
 
-  // Group by category for better readability
+function formatOffers(offers: Offer[]): string {
+  if (offers.length === 0) return 'No offers found matching the criteria.';
+
   const byCategory = new Map<string, Offer[]>();
   for (const offer of offers) {
-    if (!byCategory.has(offer.category)) {
-      byCategory.set(offer.category, []);
-    }
+    if (!byCategory.has(offer.category)) byCategory.set(offer.category, []);
     byCategory.get(offer.category)!.push(offer);
   }
 
   let output = `Found ${offers.length} offers across ${byCategory.size} categories:\n\n`;
-
-  // Sort categories alphabetically
-  const sortedCategories = Array.from(byCategory.keys()).sort((a, b) => 
-    a.localeCompare(b)
-  );
-
-  for (const category of sortedCategories) {
-    const categoryOffers = byCategory.get(category)!;
-    output += `## ${category} (${categoryOffers.length} offers)\n\n`;
-    
-    for (const offer of categoryOffers) {
-      output += `- **${offer.productName}** at ${offer.storeName}\n`;
-      output += `  - Price: ${offer.price} kr\n`;
-    }
-    output += '\n';
+  for (const category of [...byCategory.keys()].sort((a, b) => a.localeCompare(b, 'sv'))) {
+    const list = byCategory.get(category)!;
+    output += `## ${category} (${list.length} offers)\n\n`;
+    output += list.map(formatOffer).join('\n') + '\n\n';
   }
-
   return output;
 }
 
@@ -138,7 +147,7 @@ async function main() {
   const server = new Server(
     {
       name: 'matpriskollen-mcp',
-      version: '1.0.0',
+      version: '2.0.0',
     },
     {
       capabilities: {
@@ -184,7 +193,7 @@ async function main() {
         case 'get_offers': {
           const params = (args || {}) as GetOffersParams;
           const { offers } = await scrapeOffers(stores);
-          const filtered = filterOffers(offers, params, stores);
+          const filtered = filterOffers(offers, params);
           
           return {
             content: [
@@ -194,6 +203,16 @@ async function main() {
               }
             ]
           };
+        }
+
+        case 'find_stores': {
+          const { lat, lon, limit } = (args || {}) as { lat: number; lon: number; limit?: number };
+          if (typeof lat !== 'number' || typeof lon !== 'number') throw new Error('lat and lon are required numbers');
+          const found = await findStores(lat, lon, limit ?? 20);
+          const text = found
+            .map(s => `- ${s.name} (${s.chainName}) — storeKey: ${s.key}, ${s.dist} km, ${s.offerCount} offers`)
+            .join('\n');
+          return { content: [{ type: 'text', text: text || 'No stores found.' }] };
         }
 
         default:

@@ -24,7 +24,7 @@ This will open a web interface where you can:
 
 ## Manual Testing with Claude Desktop
 
-1. Add the server to your Claude Desktop config (see README.md)
+1. Add the server to your Claude Code or Claude Desktop config (see README.md)
 2. Restart Claude Desktop
 3. Look for the 🔌 icon showing connected MCP servers
 4. Try these prompts:
