@@ -1,245 +1,129 @@
 #!/usr/bin/env node
-
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  Tool
-} from '@modelcontextprotocol/sdk/types.js';
-import { readFile } from 'fs/promises';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import { Store, Offer, GetOffersParams } from './types.js';
-import { scrapeOffers, findStores } from './scraper.js';
+import { z } from 'zod';
+import { findStores, geocodePostalCode, getOffers, resolveStoreName } from './api.js';
+import { loadStores } from './config.js';
+import { filterOffers, formatNearbyStores, formatOffers } from './offers.js';
+import type { Store } from './types.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+import { VERSION } from './version.js';
 
-// Load configuration
-let stores: Store[] = [];
+const NO_STORES =
+  'No stores are configured. Use find_stores to look up storeKeys near you, then set them in ' +
+  'MATPRISKOLLEN_STORES (comma-separated) or in config.json. See the README.';
 
-async function loadStores(): Promise<void> {
-  try {
-    const configPath = join(__dirname, '..', 'config.json');
-    const configData = await readFile(configPath, 'utf-8');
-    stores = JSON.parse(configData);
-    console.error(`[Config] Loaded ${stores.length} stores from config`);
-  } catch (error) {
-    console.error('[Config] Error loading stores:', error);
-    stores = [];
-  }
+function text(value: string, isError = false) {
+  return { content: [{ type: 'text' as const, text: value }], ...(isError ? { isError } : {}) };
 }
 
-// Define MCP tools
-const tools: Tool[] = [
-  {
-    name: 'get_offers',
-    description: 'Fetch current special offers from the configured grocery stores (matpriskollen.se). Optionally filter by store, category or a search term. Returns product, sale price, comparison price, regular price, conditions (e.g. membership required) and validity dates, grouped by category.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        stores: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional: store names (case-insensitive substring, e.g. ["Lidl"]) or storeKeys to include'
-        },
-        categories: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional: category names, e.g. ["Kött", "Grönsaker"] (see get_categories)'
-        },
-        search: {
-          type: 'string',
-          description: 'Optional: case-insensitive text to match in product name, brand or subcategory, e.g. "kyckling"'
-        }
-      }
+/** Wraps a tool handler so failures come back as tool errors instead of crashing the call. */
+function safe<A>(handler: (args: A) => Promise<ReturnType<typeof text>>) {
+  return async (args: A) => {
+    try {
+      return await handler(args);
+    } catch (error) {
+      return text(`Error: ${error instanceof Error ? error.message : String(error)}`, true);
     }
-  },
-  {
-    name: 'list_stores',
-    description: 'List the configured grocery stores with their names and storeKeys.',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'get_categories',
-    description: 'List the categories present in the current offers of the configured stores, with offer counts.',
-    inputSchema: { type: 'object', properties: {} }
-  },
-  {
-    name: 'find_stores',
-    description: 'Find grocery stores near a coordinate on matpriskollen.se, returning their names, storeKeys, distance (km) and offer counts. Useful for adding stores to config.json.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        lat: { type: 'number', description: 'Latitude, e.g. 59.3143' },
-        lon: { type: 'number', description: 'Longitude, e.g. 18.0735' },
-        limit: { type: 'number', description: 'Max number of stores (default 20)' }
-      },
-      required: ['lat', 'lon']
-    }
-  }
-];
-
-function filterOffers(offers: Offer[], params: GetOffersParams): Offer[] {
-  let filtered = offers;
-
-  if (params.stores && params.stores.length > 0) {
-    const wanted = params.stores.map(s => s.toLowerCase());
-    filtered = filtered.filter(o =>
-      wanted.some(w => o.storeKey.toLowerCase() === w || o.storeName.toLowerCase().includes(w))
-    );
-  }
-
-  if (params.categories && params.categories.length > 0) {
-    const wanted = params.categories.map(c => c.toLowerCase());
-    filtered = filtered.filter(o => wanted.includes(o.category.toLowerCase()));
-  }
-
-  if (params.search) {
-    const q = params.search.toLowerCase();
-    filtered = filtered.filter(o =>
-      [o.productName, o.brand, o.subCategory].some(f => f && f.toLowerCase().includes(q))
-    );
-  }
-
-  return filtered;
+  };
 }
 
-function formatOffer(o: Offer): string {
-  const name = [o.brand, o.productName].filter(Boolean).join(' ') + (o.volume ? ` (${o.volume})` : '');
-  const parts = [`${o.priceText}`];
-  if (o.comparisonPrice) parts.push(`jmf ${o.comparisonPrice}`);
-  if (o.regularPrice) parts.push(`ord. ${o.regularPrice}`);
-  if (o.discountPercent) parts.push(`-${o.discountPercent}%`);
-  let line = `- **${name}** at ${o.storeName}: ${parts.join(', ')}`;
-  const extras: string[] = [];
-  if (o.condition) extras.push(o.condition);
-  else if (o.requiresMembership) extras.push('Requires membership card');
-  if (o.validFrom || o.validTo) extras.push(`valid ${o.validFrom}–${o.validTo}`);
-  if (o.origin) extras.push(`origin: ${o.origin}`);
-  if (extras.length) line += `\n  - ${extras.join(' · ')}`;
-  return line;
-}
+function createServer(stores: Store[]): McpServer {
+  const server = new McpServer({ name: 'matpriskollen-mcp', version: VERSION });
 
-function formatOffers(offers: Offer[]): string {
-  if (offers.length === 0) return 'No offers found matching the criteria.';
-
-  const byCategory = new Map<string, Offer[]>();
-  for (const offer of offers) {
-    if (!byCategory.has(offer.category)) byCategory.set(offer.category, []);
-    byCategory.get(offer.category)!.push(offer);
-  }
-
-  let output = `Found ${offers.length} offers across ${byCategory.size} categories:\n\n`;
-  for (const category of [...byCategory.keys()].sort((a, b) => a.localeCompare(b, 'sv'))) {
-    const list = byCategory.get(category)!;
-    output += `## ${category} (${list.length} offers)\n\n`;
-    output += list.map(formatOffer).join('\n') + '\n\n';
-  }
-  return output;
-}
-
-// Initialize and run server
-async function main() {
-  await loadStores();
-
-  const server = new Server(
+  server.registerTool(
+    'get_offers',
     {
-      name: 'matpriskollen-mcp',
-      version: '2.0.0',
+      title: 'Get grocery offers',
+      description:
+        'Current special offers (extrapriser) from the configured Swedish grocery stores, via matpriskollen.se. ' +
+        'Returns product, sale price, comparison price, regular price, discount, conditions (such as a required ' +
+        'membership card) and validity dates, grouped by category. All filters are optional.',
+      inputSchema: {
+        stores: z
+          .array(z.string())
+          .optional()
+          .describe('Store names (case-insensitive substring, e.g. ["Lidl"]) or storeKeys to include'),
+        categories: z
+          .array(z.string())
+          .optional()
+          .describe('Main category names, e.g. ["Kött", "Grönsaker"] (see get_categories)'),
+        search: z
+          .string()
+          .optional()
+          .describe('Text to match in product name, brand or subcategory, e.g. "kyckling"')
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true }
     },
-    {
-      capabilities: {
-        tools: {},
-      },
-    }
+    safe(async args => {
+      if (stores.length === 0) return text(NO_STORES, true);
+      const { offers } = await getOffers(stores);
+      return text(formatOffers(filterOffers(offers, args)));
+    })
   );
 
-  // List tools handler
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools };
-  });
+  server.registerTool(
+    'list_stores',
+    {
+      title: 'List configured stores',
+      description: 'The grocery stores this server is configured to read offers from, with their storeKeys.',
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async () => {
+      if (stores.length === 0) return text(NO_STORES);
+      await Promise.all(stores.map(s => resolveStoreName(s).catch(() => undefined)));
+      return text(stores.map(s => `- ${s.name ?? '(unknown name)'}: storeKey ${s.storeKey}`).join('\n'));
+    })
+  );
 
-  // Call tool handler
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
+  server.registerTool(
+    'get_categories',
+    {
+      title: 'List offer categories',
+      description: 'Categories present in the current offers of the configured stores, with offer counts.',
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async () => {
+      if (stores.length === 0) return text(NO_STORES, true);
+      const { categories } = await getOffers(stores);
+      return text(categories.map(c => `- ${c.name} (${c.offerCount})`).join('\n') || 'No offers right now.');
+    })
+  );
 
-    try {
-      switch (name) {
-        case 'list_stores': {
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(stores, null, 2)
-              }
-            ]
-          };
-        }
+  server.registerTool(
+    'find_stores',
+    {
+      title: 'Find stores nearby',
+      description:
+        'Find grocery stores on matpriskollen.se near a Swedish postcode or a coordinate, nearest first, ' +
+        'with storeKeys, distance in km and offer counts. Use it to choose stores for the configuration.',
+      inputSchema: {
+        postalCode: z.string().optional().describe('Swedish postcode, e.g. "116 46"'),
+        lat: z.number().optional().describe('Latitude, e.g. 59.3143 (with lon, instead of postalCode)'),
+        lon: z.number().optional().describe('Longitude, e.g. 18.0735'),
+        limit: z.number().int().min(1).max(100).optional().describe('Maximum number of stores (default 20)')
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async ({ postalCode, lat, lon, limit }) => {
+      let point: { lat: number; lon: number };
+      if (postalCode) point = await geocodePostalCode(postalCode);
+      else if (lat !== undefined && lon !== undefined) point = { lat, lon };
+      else return text('Give either postalCode, or both lat and lon.', true);
+      return text(formatNearbyStores(await findStores(point.lat, point.lon, limit ?? 20)));
+    })
+  );
 
-        case 'get_categories': {
-          const { categories } = await scrapeOffers(stores);
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(categories, null, 2)
-              }
-            ]
-          };
-        }
-
-        case 'get_offers': {
-          const params = (args || {}) as GetOffersParams;
-          const { offers } = await scrapeOffers(stores);
-          const filtered = filterOffers(offers, params);
-          
-          return {
-            content: [
-              {
-                type: 'text',
-                text: formatOffers(filtered)
-              }
-            ]
-          };
-        }
-
-        case 'find_stores': {
-          const { lat, lon, limit } = (args || {}) as { lat: number; lon: number; limit?: number };
-          if (typeof lat !== 'number' || typeof lon !== 'number') throw new Error('lat and lon are required numbers');
-          const found = await findStores(lat, lon, limit ?? 20);
-          const text = found
-            .map(s => `- ${s.name} (${s.chainName}) — storeKey: ${s.key}, ${s.dist} km, ${s.offerCount} offers`)
-            .join('\n');
-          return { content: [{ type: 'text', text: text || 'No stores found.' }] };
-        }
-
-        default:
-          throw new Error(`Unknown tool: ${name}`);
-      }
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Error: ${errorMessage}`
-          }
-        ],
-        isError: true
-      };
-    }
-  });
-
-  // Start server
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  
-  console.error('[Server] Matpriskollen MCP server started');
+  return server;
 }
 
-main().catch((error) => {
-  console.error('[Server] Fatal error:', error);
+async function main() {
+  const { stores, source } = await loadStores();
+  console.error(`[matpriskollen] ${stores.length} store(s) from ${source}`);
+  await createServer(stores).connect(new StdioServerTransport());
+}
+
+main().catch(error => {
+  console.error('[matpriskollen] Fatal error:', error);
   process.exit(1);
 });
