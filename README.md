@@ -60,6 +60,51 @@ claude mcp add matpriskollen --scope user \
 
 The example keys are ICA Supermarket Pelikan and Lidl Medborgarplatsen in Stockholm; replace them with your own. The first start takes a little longer while `npx` downloads and builds the server.
 
+## Using it in claude.ai and the Claude mobile app
+
+claude.ai and the Claude apps connect to MCP servers over the internet, so the server has to run in **HTTP mode** somewhere they can reach. Start it with `--http`:
+
+```bash
+MATPRISKOLLEN_STORES=<storeKey>,<storeKey> node dist/index.js --http 8787
+# MCP endpoint: http://127.0.0.1:8787/mcp, health check: /health
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `--http [port]` or `PORT` | off (stdio) | Serve over Streamable HTTP on this port. `PORT` alone also turns HTTP mode on, as hosting platforms set it. |
+| `HOST` | `127.0.0.1` | Address to listen on. Use `0.0.0.0` in a container. |
+| `MCP_PATH` | `/mcp` | Path of the MCP endpoint. |
+
+HTTP mode is stateless and has no login. Anyone who knows the address can use it, which only gives read access to public offer data.
+
+Then make it reachable over HTTPS and add it in claude.ai under **Settings → Connectors → Add custom connector**, with the full URL including `/mcp`.
+
+### Example: a home computer with Tailscale Funnel
+
+[Tailscale Funnel](https://tailscale.com/kb/1223/funnel) gives a computer on your tailnet a public HTTPS address. It works as long as that computer is on and awake.
+
+1. Run the server as a service. With systemd, save this as `~/.config/systemd/user/matpriskollen-mcp.service`, adjusting the paths:
+
+   ```ini
+   [Unit]
+   Description=Matpriskollen MCP server
+   After=network-online.target
+
+   [Service]
+   ExecStart=/usr/bin/node /path/to/matpriskollen-mcp/dist/index.js --http 8787
+   Environment=MATPRISKOLLEN_CONFIG=/path/to/matpriskollen-mcp/config.json
+   Restart=on-failure
+
+   [Install]
+   WantedBy=default.target
+   ```
+
+   Then run `systemctl --user enable --now matpriskollen-mcp`. To keep it running when you're logged out, run `loginctl enable-linger $USER` once.
+
+2. Publish it: `tailscale funnel --bg 8787`. The first time, Tailscale asks you to approve Funnel for your tailnet. `tailscale funnel status` shows the address.
+
+3. In claude.ai, add a custom connector with the URL `https://<machine>.<tailnet>.ts.net/mcp`.
+
 ## Configuration
 
 The server reads its store list from the first of these that is set:
@@ -104,6 +149,7 @@ Code layout:
 - `src/api.ts`: the matpriskollen.se client, with a one-hour cache
 - `src/offers.ts`: mapping, filtering and formatting of offers
 - `src/config.ts`: loading the store list
+- `src/http.ts`: HTTP mode
 - `src/find-stores.ts`: the `find-stores` command
 - `test/`: tests, run with Node's built-in test runner
 
@@ -122,7 +168,9 @@ These endpoints are unofficial and undocumented, and may change without notice. 
 
 ## Changelog
 
-**2.0.0**: matpriskollen.se was rebuilt, and the old `web.matpriskollen.se` pages that version 1 scraped are gone. The server now uses the site's JSON API. Stores are identified by a single `storeKey` instead of `storeId` and `butikId`, so update old config files. New: `find_stores`, the `search` filter, more detail per offer, configuration through environment variables, and running with `npx`.
+**2.1.0**: HTTP mode (`--http`) for claude.ai custom connectors and other remote MCP clients.
+
+**2.0.0**: matpriskollen.se was rebuilt, and the old `web.matpriskollen.se` pages that version 1 scraped are gone. The server now uses the site's JSON API. Stores are identified by a single `storeKey` instead of `storeId` and `butikId`, so update old config files. `config.json` is no longer tracked by git, so `git pull` from 1.x deletes it: copy it somewhere first, or recreate it from `config.example.json` afterwards. New: `find_stores`, the `search` filter, more detail per offer, configuration through environment variables, and running with `npx`.
 
 ## License
 
