@@ -1,204 +1,129 @@
 # Matpriskollen MCP Server
 
-A Model Context Protocol (MCP) server that provides grocery store special offers from [matpriskollen.se](https://web.matpriskollen.se/). This server enables AI agents to access current deals and suggest recipes based on available offers.
+An [MCP](https://modelcontextprotocol.io) server that gives AI assistants the current special offers (extrapriser) at Swedish grocery stores, using data from [matpriskollen.se](https://matpriskollen.se/). Ask things like *"What's on sale at my stores this week?"* or *"Suggest three dinners based on this week's offers"*.
 
-## Features
+It covers any store listed on matpriskollen.se: ICA, Coop, Lidl, Willys, Hemköp, City Gross and others.
 
-- 🏪 **Store Management**: Configure multiple grocery stores in `config.json`
-- 🔍 **Offer Scraping**: Fetches special offers from matpriskollen.se with smart caching (1-hour TTL)
-- 📊 **Category Organization**: Automatically categorizes offers (protein, vegetables, dairy, etc.)
-- 🎯 **Flexible Filtering**: Filter offers by store names, IDs, or categories
-- ⚡ **Efficient Caching**: Minimizes web scraping with intelligent cache management
+## Tools
 
-## Installation
+| Tool | What it does |
+| --- | --- |
+| `get_offers` | Current offers at your stores, grouped by category: product, sale price, comparison price, regular price, discount, conditions (such as "only with Lidl Plus" or "max 2 per household") and validity dates. Optional filters: `stores` (name or storeKey), `categories` (e.g. `["Kött"]`) and `search` (e.g. `"kyckling"`). |
+| `get_categories` | The categories in the current offers, with counts. |
+| `list_stores` | The stores you have configured. |
+| `find_stores` | Stores near a Swedish postcode (`postalCode: "116 46"`) or a coordinate (`lat`, `lon`), with their storeKeys. |
 
-1. Install dependencies:
+## Quick start
+
+You need [Node.js](https://nodejs.org) 22 or later.
+
+### 1. Find your stores
+
+Each store has a **storeKey** (a UUID). The easiest way to find yours is to start the server without any stores and ask your assistant to *"find grocery stores near postcode 116 46"*, since `find_stores` works without configuration. Or, from a clone of this repository:
+
 ```bash
 npm install
+npm run find-stores -- 11646          # all stores near a postcode
+npm run find-stores -- 11646 lidl     # only names containing "lidl"
+npm run find-stores -- 59.3143 18.0735
 ```
 
-2. Build the project:
+You can also copy the UUID from the end of a store's page URL on matpriskollen.se: `matpriskollen.se/butiker/<name>--<storeKey>`.
+
+### 2. Add the server to your MCP client
+
+The simplest setup runs the server straight from GitHub with `npx` and lists your stores in the `MATPRISKOLLEN_STORES` environment variable (comma-separated storeKeys).
+
+**Claude Code**
+
 ```bash
-npm run build
+claude mcp add matpriskollen --scope user \
+  --env MATPRISKOLLEN_STORES=bcf04db4-8823-42a9-9533-d92feda8e7a9,bbc399d2-bec0-433a-b212-d1efb9ead7ed \
+  -- npx -y github:kyngvesson/matpriskollen-mcp
 ```
 
-## Configuration
-
-Edit `config.json` to add or remove stores. Each store needs three fields:
-
-```json
-[
-  {
-    "name": "Lidl Fruängen",
-    "storeId": "711",
-    "butikId": "e22591ff-9138-4bf1-ba2e-6bffe8b2ba29"
-  },
-  {
-    "name": "Hemköp Fruängen",
-    "storeId": "3426",
-    "butikId": "77626d44-4104-4c9b-8936-c99a0258146e"
-  }
-]
-```
-
-- `name`: Your friendly name for the store
-- `storeId`: ID used in the cookie (e.g., "711")
-- `butikId`: UUID used to identify offers on the page
-
-### Finding Store IDs
-
-1. Visit [matpriskollen.se](https://web.matpriskollen.se/)
-2. Select stores you want
-3. **For storeId**: Check the `_SelectedStores` cookie in your browser's developer tools
-   - Cookie format: `"%2C711%2C3426%2C3902"`
-   - Extract the numeric IDs (e.g., `711`, `3426`, `3902`)
-4. **For butikId**: View the page source and search for `butikId=` in the "add to cart" links
-   - Format: `?butikId=e22591ff-9138-4bf1-ba2e-6bffe8b2ba29`
-   - Extract the UUID
-
-## Usage with Claude Desktop
-
-Add this to your Claude Desktop configuration file:
-
-**macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-**Windows**: `%APPDATA%/Claude/claude_desktop_config.json`
+**Claude Desktop** and other clients that use the `mcpServers` JSON format (on macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, on Windows `%APPDATA%\Claude\claude_desktop_config.json`):
 
 ```json
 {
   "mcpServers": {
     "matpriskollen": {
-      "command": "node",
-      "args": ["/absolute/path/to/matpriskollen-mcp/dist/index.js"]
+      "command": "npx",
+      "args": ["-y", "github:kyngvesson/matpriskollen-mcp"],
+      "env": {
+        "MATPRISKOLLEN_STORES": "bcf04db4-8823-42a9-9533-d92feda8e7a9,bbc399d2-bec0-433a-b212-d1efb9ead7ed"
+      }
     }
   }
 }
 ```
 
-Replace `/absolute/path/to/matpriskollen-mcp` with the actual path to this project.
+The example keys are ICA Supermarket Pelikan and Lidl Medborgarplatsen in Stockholm; replace them with your own. The first start takes a little longer while `npx` downloads and builds the server.
 
-## MCP Tools
+## Configuration
 
-### `get_offers`
+The server reads its store list from the first of these that is set:
 
-Fetch current special offers from configured stores.
+1. **`MATPRISKOLLEN_STORES`**: comma-separated storeKeys. Store names are looked up automatically.
+2. **`MATPRISKOLLEN_CONFIG`**: the path to a JSON config file.
+3. **`config.json`** in the project folder, when running from a clone.
 
-**Parameters:**
-- `storeNames` (optional): Array of store names to filter by (e.g., ["Lidl", "ICA"])
-- `storeIds` (optional): Array of store IDs from cookie to filter by (e.g., ["711", "808"])
-- `categories` (optional): Array of category names to filter by
+A config file is a list of stores, each with a `storeKey` and an optional display `name` (see [`config.example.json`](config.example.json)):
 
-**Returns:** List of offers with product name (including volume), price, store name, and category.
-
-**Example:**
-```typescript
-// Get all offers
-get_offers()
-
-// Get offers from specific store by ID
-get_offers({ storeIds: ["711"] })
-
-// Get offers from Lidl stores
-get_offers({ storeNames: ["Lidl"] })
-
-// Get protein offers
-get_offers({ categories: ["Kött"] })
-
-// Combine filters
-get_offers({ storeIds: ["711", "808"], categories: ["Grönsaker", "Frukt & bär"] })
+```json
+[
+  { "name": "ICA Supermarket Pelikan", "storeKey": "bcf04db4-8823-42a9-9533-d92feda8e7a9" },
+  { "name": "Lidl Medborgarplatsen", "storeKey": "bbc399d2-bec0-433a-b212-d1efb9ead7ed" }
+]
 ```
 
-### `list_stores`
+## Running from a clone
 
-Returns all configured stores with their names and IDs.
-
-**Example:**
-```typescript
-list_stores()
+```bash
+git clone https://github.com/kyngvesson/matpriskollen-mcp.git
+cd matpriskollen-mcp
+npm install                          # installs and builds
+cp config.example.json config.json   # then edit config.json
+claude mcp add matpriskollen --scope user -- node "$PWD/dist/index.js"
 ```
 
-### `get_categories`
-
-Returns all available offer categories from the website.
-
-**Example:**
-```typescript
-get_categories()
-```
+For other clients, use `node` as the command and the absolute path to `dist/index.js` as the argument.
 
 ## Development
 
-**Check which stores have offers:**
 ```bash
-npm run check-stores
+npm run build      # compile TypeScript to dist/
+npm run dev        # compile in watch mode
+npm test           # build, then run the tests (no network needed)
+npm run inspector  # try the tools in the MCP Inspector
 ```
 
-**Watch mode for development:**
-```bash
-npm run dev
-```
+Code layout:
 
-**Build for production:**
-```bash
-npm run build
-```
+- `src/index.ts`: the MCP server and its tools
+- `src/api.ts`: the matpriskollen.se client, with a one-hour cache
+- `src/offers.ts`: mapping, filtering and formatting of offers
+- `src/config.ts`: loading the store list
+- `src/find-stores.ts`: the `find-stores` command
+- `test/`: tests, run with Node's built-in test runner
 
-**Start the server:**
-```bash
-npm start
-```
+## How it works
 
-**Test with MCP Inspector:**
-```bash
-npm run inspector
-```
+matpriskollen.se has no public API, so this server uses the JSON endpoints its own website uses:
 
-This will open a web interface where you can test the MCP tools interactively.
+- `GET /api/v1/stores/{storeKey}/offers` for a store's offers
+- `GET /api/v1/stores/{storeKey}` for a store's name and address
+- `GET /api/v1/stores?lat=…&lon=…` for nearby stores
+- `GET /api/geo/postal-code?postalCode=…` to turn a postcode into coordinates
 
-## How It Works
+Offers are cached for an hour. If matpriskollen.se can't be reached, the last cached offers are returned when there are any.
 
-1. **Store Configuration**: Stores are defined in `config.json` with name, storeId (for cookie), and butikId (for matching)
-2. **Web Scraping**: The server scrapes matpriskollen.se using the `_SelectedStores` cookie with storeIds
-3. **Category Discovery**: Fetches all available categories from the main page
-4. **Offer Extraction**: Scrapes offers from all category pages (currently 23 categories)
-5. **butikId Matching**: Each offer contains a butikId that is matched against the config to get the friendly store name
-6. **HTML Parsing**: Extracts product names, prices, volumes, and butikIds from offer tables
-7. **Caching**: Results are cached for 1 hour to minimize requests
-8. **Filtering**: Offers can be filtered by store ID (cookie ID), store name, or category
-9. **MCP Tools**: Exposes three tools that AI agents can call to access the data
+These endpoints are unofficial and undocumented, and may change without notice. If the server stops returning offers, `src/api.ts` is the place to look. Please use it for personal use at a reasonable request rate.
 
-## Recipe Suggestions
+## Changelog
 
-The MCP server provides the data; your AI agent handles recipe suggestions. The server:
-- Fetches offers from all configured stores
-- Includes store chain name to distinguish between stores in the same location (e.g., "Lidl Fruängen" vs "Coop Fruängen")
-- Covers all available categories including vegetables, meat, dairy, snacks, and more
-- Provides current sale prices with volume information
-- Groups offers by category for easy scanning
-
-Your AI agent can use this data to:
-- Suggest recipes based on available ingredients on sale
-- Filter offers by specific stores or chains
-- Optimize for maximum savings
-- Focus on healthy options (vegetables, protein)
-- Consider dietary restrictions
-
-## Technical Details
-
-- **Language**: TypeScript
-- **MCP SDK**: `@modelcontextprotocol/sdk`
-- **Dependencies**: Minimal (only MCP SDK + TypeScript)
-- **Web Scraping**: Native Node.js `fetch` API
-- **Cache TTL**: 1 hour (3600000ms)
-- **Transport**: stdio (standard input/output)
-
-## Notes
-
-⚠️ **HTML Parsing**: The scraper uses regex-based HTML parsing. If matpriskollen.se changes their HTML structure, the parsing logic in `src/scraper.ts` may need updates.
-
-⚠️ **Cache Behavior**: If scraping fails, the server will return stale cache data if available. Check logs for cache status.
-
-⚠️ **butikId Requirement**: Each store must have a valid `butikId` that matches the UUID used on matpriskollen.se. Offers without a matching butikId in your config will be filtered out. Use `npm run check-stores` to verify all stores have offers.
+**2.0.0**: matpriskollen.se was rebuilt, and the old `web.matpriskollen.se` pages that version 1 scraped are gone. The server now uses the site's JSON API. Stores are identified by a single `storeKey` instead of `storeId` and `butikId`, so update old config files. New: `find_stores`, the `search` filter, more detail per offer, configuration through environment variables, and running with `npx`.
 
 ## License
 
-MIT
+[MIT](LICENSE). Not affiliated with Matpriskollen.

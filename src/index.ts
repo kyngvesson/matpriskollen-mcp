@@ -1,226 +1,129 @@
 #!/usr/bin/env node
-
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  Tool
-} from '@modelcontextprotocol/sdk/types.js';
-import { readFile } from 'fs/promises';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import { Store, Offer, GetOffersParams } from './types.js';
-import { scrapeOffers } from './scraper.js';
+import { z } from 'zod';
+import { findStores, geocodePostalCode, getOffers, resolveStoreName } from './api.js';
+import { loadStores } from './config.js';
+import { filterOffers, formatNearbyStores, formatOffers } from './offers.js';
+import type { Store } from './types.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
+import { VERSION } from './version.js';
 
-// Load configuration
-let stores: Store[] = [];
+const NO_STORES =
+  'No stores are configured. Use find_stores to look up storeKeys near you, then set them in ' +
+  'MATPRISKOLLEN_STORES (comma-separated) or in config.json. See the README.';
 
-async function loadStores(): Promise<void> {
-  try {
-    const configPath = join(__dirname, '..', 'config.json');
-    const configData = await readFile(configPath, 'utf-8');
-    stores = JSON.parse(configData);
-    console.error(`[Config] Loaded ${stores.length} stores from config`);
-  } catch (error) {
-    console.error('[Config] Error loading stores:', error);
-    stores = [];
-  }
+function text(value: string, isError = false) {
+  return { content: [{ type: 'text' as const, text: value }], ...(isError ? { isError } : {}) };
 }
 
-// Define MCP tools
-const tools: Tool[] = [
-  {
-    name: 'get_offers',
-    description: 'Fetch current special offers from configured grocery stores. Can be filtered by store names/IDs or categories. Returns product name, price, category, and store.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        storeIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional: Filter by store IDs from cookie (e.g., ["711", "3426"])'
-        },
-        categories: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Optional: Filter by category slugs (use get_categories to see available categories)'
-        }
-      }
-    }
-  },
-  {
-    name: 'list_stores',
-    description: 'List all configured grocery stores with their names and IDs. Use this to see which stores are available.',
-    inputSchema: {
-      type: 'object',
-      properties: {}
-    }
-  },
-  {
-    name: 'get_categories',
-    description: 'Get all available offer categories from the website. Categories include things like protein, vegetables, dairy, etc. Use these category names to filter offers.',
-    inputSchema: {
-      type: 'object',
-      properties: {}
-    }
-  }
-];
-
-// Filter offers based on parameters
-function filterOffers(offers: Offer[], params: GetOffersParams, stores: Store[]): Offer[] {
-  let filtered = offers;
-
-  if (params.storeIds && params.storeIds.length > 0) {
-    // Map store IDs to butikIds for filtering
-    const butikIds = stores
-      .filter(s => params.storeIds!.includes(s.storeId))
-      .map(s => s.butikId);
-    
-    if (butikIds.length > 0) {
-      filtered = filtered.filter(o => butikIds.includes(o.butikId));
-    }
-  }
-
-  if (params.categories && params.categories.length > 0) {
-    const categoriesLower = params.categories.map(c => c.toLowerCase());
-    filtered = filtered.filter(o => 
-      categoriesLower.includes(o.category.toLowerCase())
-    );
-  }
-
-  return filtered;
-}
-
-// Format offers for output
-function formatOffers(offers: Offer[]): string {
-  if (offers.length === 0) {
-    return 'No offers found matching the criteria.';
-  }
-
-  // Group by category for better readability
-  const byCategory = new Map<string, Offer[]>();
-  for (const offer of offers) {
-    if (!byCategory.has(offer.category)) {
-      byCategory.set(offer.category, []);
-    }
-    byCategory.get(offer.category)!.push(offer);
-  }
-
-  let output = `Found ${offers.length} offers across ${byCategory.size} categories:\n\n`;
-
-  // Sort categories alphabetically
-  const sortedCategories = Array.from(byCategory.keys()).sort((a, b) => 
-    a.localeCompare(b)
-  );
-
-  for (const category of sortedCategories) {
-    const categoryOffers = byCategory.get(category)!;
-    output += `## ${category} (${categoryOffers.length} offers)\n\n`;
-    
-    for (const offer of categoryOffers) {
-      output += `- **${offer.productName}** at ${offer.storeName}\n`;
-      output += `  - Price: ${offer.price} kr\n`;
-    }
-    output += '\n';
-  }
-
-  return output;
-}
-
-// Initialize and run server
-async function main() {
-  await loadStores();
-
-  const server = new Server(
-    {
-      name: 'matpriskollen-mcp',
-      version: '1.0.0',
-    },
-    {
-      capabilities: {
-        tools: {},
-      },
-    }
-  );
-
-  // List tools handler
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools };
-  });
-
-  // Call tool handler
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-
+/** Wraps a tool handler so failures come back as tool errors instead of crashing the call. */
+function safe<A>(handler: (args: A) => Promise<ReturnType<typeof text>>) {
+  return async (args: A) => {
     try {
-      switch (name) {
-        case 'list_stores': {
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(stores, null, 2)
-              }
-            ]
-          };
-        }
-
-        case 'get_categories': {
-          const { categories } = await scrapeOffers(stores);
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify(categories, null, 2)
-              }
-            ]
-          };
-        }
-
-        case 'get_offers': {
-          const params = (args || {}) as GetOffersParams;
-          const { offers } = await scrapeOffers(stores);
-          const filtered = filterOffers(offers, params, stores);
-          
-          return {
-            content: [
-              {
-                type: 'text',
-                text: formatOffers(filtered)
-              }
-            ]
-          };
-        }
-
-        default:
-          throw new Error(`Unknown tool: ${name}`);
-      }
+      return await handler(args);
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      return {
-        content: [
-          {
-            type: 'text',
-            text: `Error: ${errorMessage}`
-          }
-        ],
-        isError: true
-      };
+      return text(`Error: ${error instanceof Error ? error.message : String(error)}`, true);
     }
-  });
-
-  // Start server
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  
-  console.error('[Server] Matpriskollen MCP server started');
+  };
 }
 
-main().catch((error) => {
-  console.error('[Server] Fatal error:', error);
+function createServer(stores: Store[]): McpServer {
+  const server = new McpServer({ name: 'matpriskollen-mcp', version: VERSION });
+
+  server.registerTool(
+    'get_offers',
+    {
+      title: 'Get grocery offers',
+      description:
+        'Current special offers (extrapriser) from the configured Swedish grocery stores, via matpriskollen.se. ' +
+        'Returns product, sale price, comparison price, regular price, discount, conditions (such as a required ' +
+        'membership card) and validity dates, grouped by category. All filters are optional.',
+      inputSchema: {
+        stores: z
+          .array(z.string())
+          .optional()
+          .describe('Store names (case-insensitive substring, e.g. ["Lidl"]) or storeKeys to include'),
+        categories: z
+          .array(z.string())
+          .optional()
+          .describe('Main category names, e.g. ["Kött", "Grönsaker"] (see get_categories)'),
+        search: z
+          .string()
+          .optional()
+          .describe('Text to match in product name, brand or subcategory, e.g. "kyckling"')
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async args => {
+      if (stores.length === 0) return text(NO_STORES, true);
+      const { offers } = await getOffers(stores);
+      return text(formatOffers(filterOffers(offers, args)));
+    })
+  );
+
+  server.registerTool(
+    'list_stores',
+    {
+      title: 'List configured stores',
+      description: 'The grocery stores this server is configured to read offers from, with their storeKeys.',
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async () => {
+      if (stores.length === 0) return text(NO_STORES);
+      await Promise.all(stores.map(s => resolveStoreName(s).catch(() => undefined)));
+      return text(stores.map(s => `- ${s.name ?? '(unknown name)'}: storeKey ${s.storeKey}`).join('\n'));
+    })
+  );
+
+  server.registerTool(
+    'get_categories',
+    {
+      title: 'List offer categories',
+      description: 'Categories present in the current offers of the configured stores, with offer counts.',
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async () => {
+      if (stores.length === 0) return text(NO_STORES, true);
+      const { categories } = await getOffers(stores);
+      return text(categories.map(c => `- ${c.name} (${c.offerCount})`).join('\n') || 'No offers right now.');
+    })
+  );
+
+  server.registerTool(
+    'find_stores',
+    {
+      title: 'Find stores nearby',
+      description:
+        'Find grocery stores on matpriskollen.se near a Swedish postcode or a coordinate, nearest first, ' +
+        'with storeKeys, distance in km and offer counts. Use it to choose stores for the configuration.',
+      inputSchema: {
+        postalCode: z.string().optional().describe('Swedish postcode, e.g. "116 46"'),
+        lat: z.number().optional().describe('Latitude, e.g. 59.3143 (with lon, instead of postalCode)'),
+        lon: z.number().optional().describe('Longitude, e.g. 18.0735'),
+        limit: z.number().int().min(1).max(100).optional().describe('Maximum number of stores (default 20)')
+      },
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    safe(async ({ postalCode, lat, lon, limit }) => {
+      let point: { lat: number; lon: number };
+      if (postalCode) point = await geocodePostalCode(postalCode);
+      else if (lat !== undefined && lon !== undefined) point = { lat, lon };
+      else return text('Give either postalCode, or both lat and lon.', true);
+      return text(formatNearbyStores(await findStores(point.lat, point.lon, limit ?? 20)));
+    })
+  );
+
+  return server;
+}
+
+async function main() {
+  const { stores, source } = await loadStores();
+  console.error(`[matpriskollen] ${stores.length} store(s) from ${source}`);
+  await createServer(stores).connect(new StdioServerTransport());
+}
+
+main().catch(error => {
+  console.error('[matpriskollen] Fatal error:', error);
   process.exit(1);
 });
