@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -55,6 +56,28 @@ test('HTTP mode serves MCP, a health check and rejects other routes', async () =
   } finally {
     child.kill('SIGTERM');
     await once(child, 'exit');
+  }
+});
+
+/** Sends the path as is; fetch would normalise or reject it. */
+async function rawStatus(port, path) {
+  const req = request({ host: '127.0.0.1', port, path }).end();
+  const [res] = await once(req, 'response');
+  res.resume();
+  return res.statusCode;
+}
+
+test('a malformed request target gets 400 and the server keeps running', async () => {
+  const port = await freePort();
+  const { child } = await startServer({ PORT: String(port) });
+  try {
+    for (const path of ['//', 'http://[', '//:0']) assert.equal(await rawStatus(port, path), 400, path);
+    assert.equal(await rawStatus(port, '/health'), 200);
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM');
+      await once(child, 'exit');
+    }
   }
 });
 

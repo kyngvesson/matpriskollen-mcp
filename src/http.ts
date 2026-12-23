@@ -26,7 +26,9 @@ const methodNotAllowed = {
  */
 export function startHttpServer(makeServer: () => McpServer, options: HttpOptions) {
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+    // The URL constructor throws on request targets such as "//", which anyone can send.
+    const path = URL.parse(req.url ?? '/', 'http://localhost')?.pathname;
+    if (path === undefined) return sendJson(res, 400, { error: 'Bad request' });
 
     if (path === '/health') return sendJson(res, 200, { status: 'ok' });
     if (path !== options.path) return sendJson(res, 404, { error: 'Not found' });
