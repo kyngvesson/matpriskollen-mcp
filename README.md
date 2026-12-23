@@ -145,7 +145,8 @@ npm run inspector  # try the tools in the MCP Inspector
 
 Code layout:
 
-- `src/index.ts`: the MCP server and its tools
+- `src/index.ts`: reads the settings and starts, over stdio or HTTP
+- `src/tools.ts`: the tools, as clients see them
 - `src/api.ts`: the matpriskollen.se client, with a one-hour cache
 - `src/offers.ts`: mapping, filtering and formatting of offers
 - `src/config.ts`: loading the store list
