@@ -9,8 +9,6 @@ export interface Offer {
   productName: string;
   brand: string | null;
   volume: string;
-  /** Numeric sale price: the first number in priceText. */
-  price: number | null;
   /** e.g. "11,90/frp" or "2 för 40,00" */
   priceText: string;
   /** e.g. "23,80/kg" */

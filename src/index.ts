@@ -18,6 +18,11 @@ function text(value: string, isError = false) {
   return { content: [{ type: 'text' as const, text: value }], ...(isError ? { isError } : {}) };
 }
 
+/** Puts a note first when some stores are old or missing, so the answer isn't taken as complete. */
+function withProblems(value: string, problems: string[]) {
+  return problems.length ? `Note:\n${problems.map(p => `- ${p}`).join('\n')}\n\n${value}` : value;
+}
+
 /** Wraps a tool handler so failures come back as tool errors instead of crashing the call. */
 function safe<A>(handler: (args: A) => Promise<ReturnType<typeof text>>) {
   return async (args: A) => {
@@ -58,8 +63,8 @@ function createServer(stores: Store[]): McpServer {
     },
     safe(async args => {
       if (stores.length === 0) return text(NO_STORES, true);
-      const { offers } = await getOffers(stores);
-      return text(formatOffers(filterOffers(offers, args)));
+      const { offers, problems } = await getOffers(stores);
+      return text(withProblems(formatOffers(filterOffers(offers, args)), problems));
     })
   );
 
@@ -86,8 +91,9 @@ function createServer(stores: Store[]): McpServer {
     },
     safe(async () => {
       if (stores.length === 0) return text(NO_STORES, true);
-      const { categories } = await getOffers(stores);
-      return text(categories.map(c => `- ${c.name} (${c.offerCount})`).join('\n') || 'No offers right now.');
+      const { categories, problems } = await getOffers(stores);
+      const list = categories.map(c => `- ${c.name} (${c.offerCount})`).join('\n') || 'No offers right now.';
+      return text(withProblems(list, problems));
     })
   );
 

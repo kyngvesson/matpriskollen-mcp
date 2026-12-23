@@ -6,7 +6,6 @@ import {
   formatOffer,
   formatOffers,
   mapOffer,
-  parsePrice,
   toDate
 } from '../dist/offers.js';
 
@@ -33,14 +32,6 @@ const apiOffer = {
 
 const KEY = 'bbc399d2-bec0-433a-b212-d1efb9ead7ed';
 
-test('parsePrice reads Swedish price formats', () => {
-  assert.equal(parsePrice('11,90/frp'), 11.9);
-  assert.equal(parsePrice('2 för 40,00'), 2);
-  assert.equal(parsePrice('1 299,00/st'), 1299);
-  assert.equal(parsePrice('89/kg'), 89);
-  assert.equal(parsePrice(''), null);
-});
-
 test('toDate uses Stockholm time', () => {
   // 2026-12-13T23:00:00Z is midnight on the 14th in Stockholm.
   assert.equal(toDate(Date.UTC(2026, 11, 13, 23) / 1000), '2026-12-14');
@@ -53,7 +44,6 @@ test('mapOffer maps API fields', () => {
     productName: 'Valnötter Grenoble m. skal',
     brand: null,
     volume: '1 kg',
-    price: 59.9,
     priceText: '59,90/frp',
     comparisonPrice: '59,90/kg',
     regularPrice: '74,90/frp',
@@ -109,8 +99,13 @@ test('formatOffer includes prices and conditions', () => {
   assert.equal(
     formatOffer(offers[0]),
     '- **Valnötter Grenoble m. skal (1 kg)** at Lidl Medborgarplatsen: 59,90/frp, jmf 59,90/kg, ord. 74,90/frp, -20%\n' +
-      '  - Gäller endast med Lidl Plus-appen. · valid 2026-12-14–2026-12-20 · origin: Frankrike'
+      '  - Gäller endast med Lidl Plus-appen. · Requires membership card · valid 2026-12-14–2026-12-20 · origin: Frankrike'
   );
+});
+
+test('formatOffer shows the membership requirement next to another condition', () => {
+  const o = mapOffer({ price: '10,00/st', condition: 'Max 2 per hushåll', requiresMembershipCard: true }, 'ICA', KEY);
+  assert.match(formatOffer(o), /Max 2 per hushåll · Requires membership card/);
 });
 
 test('formatOffers groups by category', () => {

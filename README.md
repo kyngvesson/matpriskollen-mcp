@@ -162,7 +162,7 @@ matpriskollen.se has no public API, so this server uses the JSON endpoints its o
 - `GET /api/v1/stores?lat=…&lon=…` for nearby stores
 - `GET /api/geo/postal-code?postalCode=…` to turn a postcode into coordinates
 
-Offers are cached for an hour. If matpriskollen.se can't be reached, the last cached offers are returned when there are any.
+Offers are cached for an hour. If a store can't be refreshed, its last offers are returned when there are any, and the answer says which stores are old or missing.
 
 These endpoints are unofficial and undocumented, and may change without notice. If the server stops returning offers, `src/api.ts` is the place to look. Please use it for personal use at a reasonable request rate.
 

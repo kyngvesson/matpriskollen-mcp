@@ -11,6 +11,8 @@ const USER_AGENT = `matpriskollen-mcp/${VERSION}`;
 export interface OffersResult {
   offers: Offer[];
   categories: Category[];
+  /** Stores whose offers are old or missing, in words. Empty when all is well. */
+  problems: string[];
 }
 
 async function fetchJSON<T>(path: string): Promise<T> {
@@ -36,7 +38,8 @@ export async function resolveStoreName(store: Store): Promise<string> {
 /** Fetches all current offers for one store. */
 export async function fetchStoreOffers(store: Store): Promise<Offer[]> {
   const [name, data] = await Promise.all([
-    resolveStoreName(store),
+    // The name is only for display, so a failed lookup must not cost the store its offers.
+    resolveStoreName(store).catch(() => store.storeKey),
     fetchJSON<{ offers?: ApiOffer[] }>(`/api/v1/stores/${encodeURIComponent(store.storeKey)}/offers`)
   ]);
   return (data.offers ?? []).map(o => mapOffer(o, name, store.storeKey));
@@ -61,49 +64,55 @@ export async function geocodePostalCode(postalCode: string): Promise<{ lat: numb
   return { lat: result.lat, lon: result.lon };
 }
 
-let cache: (OffersResult & { timestamp: number; storesKey: string }) | null = null;
-let inFlight: { storesKey: string; promise: Promise<OffersResult> } | null = null;
+/** The last good answer per store. A failed refresh leaves it in place, so it is tried again on the next call. */
+const cache = new Map<string, { offers: Offer[]; timestamp: number }>();
+const inFlight = new Map<string, Promise<Offer[]>>();
 
-/** Fetches offers for all given stores, with a 1-hour cache. */
-export async function getOffers(stores: Store[]): Promise<OffersResult> {
-  const storesKey = stores.map(s => s.storeKey).join(',');
-  if (cache && cache.storesKey === storesKey && Date.now() - cache.timestamp < CACHE_TTL_MS) {
-    return cache;
-  }
-  if (inFlight?.storesKey === storesKey) return inFlight.promise;
-
-  const promise = fetchAll(stores, storesKey).finally(() => {
-    inFlight = null;
-  });
-  inFlight = { storesKey, promise };
+function refresh(store: Store): Promise<Offer[]> {
+  const running = inFlight.get(store.storeKey);
+  if (running) return running;
+  const promise = fetchStoreOffers(store)
+    .then(offers => {
+      cache.set(store.storeKey, { offers, timestamp: Date.now() });
+      console.error(`[matpriskollen] ${store.name ?? store.storeKey}: ${offers.length} offers`);
+      return offers;
+    })
+    .finally(() => inFlight.delete(store.storeKey));
+  inFlight.set(store.storeKey, promise);
   return promise;
 }
 
-async function fetchAll(stores: Store[], storesKey: string): Promise<OffersResult> {
-  console.error('[matpriskollen] Fetching offers');
-  const results = await Promise.allSettled(stores.map(fetchStoreOffers));
-
-  const offers: Offer[] = [];
+/**
+ * Offers for all given stores, each cached for an hour. A store that can't be refreshed keeps its
+ * earlier offers; `problems` says which stores are old or missing. Throws only if there is nothing at all.
+ */
+export async function getOffers(stores: Store[]): Promise<OffersResult> {
+  const problems: string[] = [];
   const errors: string[] = [];
-  results.forEach((r, i) => {
-    const label = stores[i].name ?? stores[i].storeKey;
-    if (r.status === 'fulfilled') {
-      offers.push(...r.value);
-      console.error(`[matpriskollen] ${label}: ${r.value.length} offers`);
-    } else {
-      errors.push(`${label}: ${r.reason instanceof Error ? r.reason.message : r.reason}`);
-      console.error(`[matpriskollen] ${label} failed:`, r.reason);
-    }
-  });
-
+  const perStore = await Promise.all(
+    stores.map(async store => {
+      const cached = cache.get(store.storeKey);
+      if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) return cached.offers;
+      try {
+        return await refresh(store);
+      } catch (error) {
+        const label = store.name ?? store.storeKey;
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`[matpriskollen] ${label} failed: ${reason}`);
+        if (cached) {
+          const minutes = Math.round((Date.now() - cached.timestamp) / 60_000);
+          problems.push(`${label}: could not be refreshed, these offers were fetched ${minutes} minutes ago`);
+          return cached.offers;
+        }
+        errors.push(`${label}: ${reason}`);
+        problems.push(`${label}: could not be reached, its offers are missing`);
+        return [];
+      }
+    })
+  );
   if (stores.length > 0 && errors.length === stores.length) {
-    if (cache?.storesKey === storesKey) {
-      console.error('[matpriskollen] All stores failed, returning stale cache');
-      return cache;
-    }
     throw new Error(`Failed to fetch offers. ${errors.join('; ')}`);
   }
-
-  cache = { offers, categories: countCategories(offers), timestamp: Date.now(), storesKey };
-  return cache;
+  const offers = perStore.flat();
+  return { offers, categories: countCategories(offers), problems };
 }

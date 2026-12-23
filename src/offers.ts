@@ -1,12 +1,6 @@
 // Pure functions for turning API data into offers, filtering and formatting them.
 import type { ApiOffer, Category, NearbyStore, Offer, OfferFilter } from './types.js';
 
-/** Parses the first number in strings like "11,90/frp", "2 för 40,00" or "1 299,00/st". */
-export function parsePrice(text: string): number | null {
-  const m = /(\d+(?:[,.]\d+)?)/.exec(text.replace(/(\d)\s(?=\d{3}\b)/g, '$1'));
-  return m ? parseFloat(m[1].replace(',', '.')) : null;
-}
-
 /** Formats a Unix timestamp (seconds) as a Stockholm-local YYYY-MM-DD date. */
 export function toDate(unixSeconds: number | null | undefined): string {
   if (!unixSeconds) return '';
@@ -21,7 +15,6 @@ export function mapOffer(o: ApiOffer, storeName: string, storeKey: string): Offe
     productName: (p.name || o.description || '').trim(),
     brand: brand?.trim() || null,
     volume: (o.volume ?? '').trim(),
-    price: parsePrice(priceText),
     priceText,
     comparisonPrice: (o.comprice ?? '').trim(),
     regularPrice: (o.regular ?? '').trim(),
@@ -80,7 +73,7 @@ export function formatOffer(o: Offer): string {
 
   const details: string[] = [];
   if (o.condition) details.push(o.condition);
-  else if (o.requiresMembership) details.push('Requires membership card');
+  if (o.requiresMembership) details.push('Requires membership card');
   if (o.validFrom || o.validTo) details.push(`valid ${o.validFrom}–${o.validTo}`);
   if (o.origin) details.push(`origin: ${o.origin}`);
 
